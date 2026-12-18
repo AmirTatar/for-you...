@@ -264,7 +264,7 @@
       function resize() {
 
         dpr = Math.min(window.devicePixelRatio || 1, 2);
-|---|
+        width = window.innerWidth;
         height = window.innerHeight;
 
         canvas.width = Math.floor(width * dpr);
