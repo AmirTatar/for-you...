@@ -1,0 +1,500 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>all for you</title>
+  <style>
+    /* Сброс отступов и запрет скролла/зума на iPhone */
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      width: 100%;
+      /* 100dvh учитывает выезжающую адресную строку Safari на iOS */
+      height: 100dvh;
+      overflow: hidden;
+      background: #050507;
+      color: #fff2e6;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      touch-action: manipulation;
+      user-select: none;
+    }
+
+    /* Полноэкранный холст */
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+
+    /* Минималистичный терминальный статус-бар снизу */
+    .hud {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0 20px;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      color: rgba(255, 224, 198, 0.48);
+      pointer-events: none;
+      text-transform: lowercase;
+    }
+
+    .hud .phase {
+      color: #ff8e3c;
+    }
+
+    .hud .hint {
+      opacity: 0;
+      transition: opacity 0.8s ease;
+    }
+
+    .hud .hint.visible {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div class="hud">
+    <div>state: <span id="phaseLabel" class="phase">spark</span></div>
+    <div id="replayHint" class="hint">tap to replay</div>
+  </div>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById('scene');
+      const ctx = canvas.getContext('2d');
+      const phaseLabel = document.getElementById('phaseLabel');
+      const replayHint = document.getElementById('replayHint');
+
+      // Набор ASCII-символов от лёгких к плотным (в духе терминальной графики)
+      const ASCII_CHARS = '.:+*#%@830';
+      const FINAL_TEXT = 'all for you';
+
+      // Тайминги сцен в секундах
+      const T_SPARK_END = 4.2;   // 0.0 – 4.2s: две искры рисуют сердце и бесконечность
+      const T_FILL_END  = 10.2;  // 4.2 – 10.2s: жидкое заполнение сердца снизу вверх
+      const T_PULSE_END = 18.0;  // 10.2 – 18.0s: пульсация (72 bpm), волны и искры
+      // после 18.0s: finale (мягкий пульс + проявление фразы "all for you")
+
+      let width = 0;
+      let height = 0;
+      let dpr = 1;
+      let cellW = 10;
+      let cellH = 14;
+      let cols = 0;
+      let rows = 0;
+      let scale = 1;
+      let centerX = 0;
+      let centerY = 0;
+
+      let startTime = performance.now();
+      let lastTime = startTime;
+
+      // Кэшированные точки кривых (в нормализованных координатах)
+      const heartPoints = [];
+      const infPoints = [];
+      const HEART_SAMPLES = 220;
+      const INF_SAMPLES = 180;
+
+      // Частицы-искры и расходящиеся волны
+      const particles = [];
+      const ripples = [];
+      let lastBeatIndex = -1;
+
+      // Параметрическое уравнение классического сердца
+      function getHeartPoint(t) {
+        const s = Math.sin(t);
+        const x = 16 * s * s * s;
+        const y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+        return { x: x / 17.5, y: y / 17.5 };
+      }
+
+      // Лемниската Бернулли (знак бесконечности)
+      function getInfPoint(t) {
+        const sin = Math.sin(t);
+        const cos = Math.cos(t);
+        const denom = 1 + sin * sin;
+        return {
+          x: (cos / denom) * 1.18,
+          y: ((sin * cos) / denom) * 1.18
+        };
+      }
+
+      // Заполняем массивы точек один раз при старте
+      for (let i = 0; i < HEART_SAMPLES; i++) {
+        heartPoints.push(getHeartPoint((i / HEART_SAMPLES) * Math.PI * 2));
+      }
+      for (let i = 0; i < INF_SAMPLES; i++) {
+        infPoints.push(getInfPoint((i / INF_SAMPLES) * Math.PI * 2));
+      }
+
+      // Проверка, лежит ли точка (nx, ny) внутри сердца (ray casting / чёт-нечёт по лучу)
+      function isInsideHeart(nx, ny) {
+        let inside = false;
+        for (let i = 0, j = heartPoints.length - 1; i < heartPoints.length; j = i++) {
+          const xi = heartPoints[i].x, yi = heartPoints[i].y;
+          const xj = heartPoints[j].x, yj = heartPoints[j].y;
+          const intersect = ((yi > ny) !== (yj > ny)) &&
+            (nx < (xj - xi) * (ny - yi) / (yj - yi + 1e-9) + xi);
+          if (intersect) inside = !inside;
+        }
+        return inside;
+      }
+
+      // Адаптивный пересчёт сетки под любой экран (iPhone portrait / MacBook landscape)
+      function resize() {
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        width = window.innerWidth;
+        height = window.innerHeight;
+
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        const isPortrait = height > width;
+        // Подбираем размер шрифта так, чтобы детализация оставалась читаемой
+        const fontSize = isPortrait
+          ? Math.max(9, Math.min(13, width / 34))
+          : Math.max(11, Math.min(15, Math.min(width, height) / 48));
+
+        cellH = fontSize * 1.18;
+        cellW = fontSize * 0.72;
+        cols = Math.floor(width / cellW);
+        rows = Math.floor(height / cellH);
+
+        // Масштаб фигуры с запасом под края экрана и нижний статус-бар
+        const minSide = Math.min(width * 0.42, height * 0.36);
+        scale = minSide;
+        centerX = width / 2;
+        centerY = isPortrait ? height * 0.44 : height * 0.47;
+
+        ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+      }
+
+      // Плавная функция сглаживания (ease-in-out cubic)
+      function easeInOut(x) {
+        return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+      }
+
+      // Симуляция двойного удара сердца (72 bpm = 0.833 с на цикл)
+      function getHeartbeat(t) {
+        const period = 60 / 72;
+        const p = (t % period) / period;
+        // Первый основной удар + второй слабее
+        const beat1 = Math.exp(-Math.pow((p - 0.14) / 0.055, 2));
+        const beat2 = 0.55 * Math.exp(-Math.pow((p - 0.30) / 0.065, 2));
+        return beat1 + beat2;
+      }
+
+      // Спавн искр в точке (x, y)
+      function spawnSparks(x, y, count, speedMul = 1, warm = true) {
+        for (let i = 0; i < count; i++) {
+          const angle = Math.random() * Math.PI * 2;
+          const speed = (28 + Math.random() * 88) * speedMul;
+          particles.push({
+            x,
+            y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed - 18 * Math.random(),
+            life: 0.65 + Math.random() * 0.85,
+            maxLife: 1.5,
+            ch: ASCII_CHARS[Math.floor(Math.random() * ASCII_CHARS.length)],
+            warm
+          });
+        }
+      }
+
+      // Обновление состояния частиц и волн
+      function updateEffects(dt) {
+        for (let i = particles.length - 1; i >= 0; i--) {
+          const p = particles[i];
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.vx *= 0.96;
+          p.vy *= 0.96;
+          p.vy += 18 * dt; // лёгкая гравитация
+          p.life -= dt;
+          if (p.life <= 0) particles.splice(i, 1);
+        }
+
+        for (let i = ripples.length - 1; i >= 0; i--) {
+          const r = ripples[i];
+          r.radius += dt * 1.15;
+          r.alpha -= dt * 0.95;
+          if (r.alpha <= 0) ripples.splice(i, 1);
+        }
+      }
+
+      // Отрисовка кривой точками-символами с эффектом светящегося хвоста
+      function drawCurveASCII(points, progress, colorRGB, pulseScale, t, isSparkHead) {
+        const count = Math.floor(points.length * Math.min(1, progress));
+        for (let i = 0; i < count; i++) {
+          const pt = points[i];
+          const sx = centerX + pt.x * scale * pulseScale;
+          const sy = centerY + pt.y * scale * pulseScale;
+
+          // Чем ближе точка к «голове» луча — тем ярче
+          const distFromHead = count - i;
+          const glow = isSparkHead && distFromHead < 18 ? (1 - distFromHead / 18) : 0;
+          const alpha = Math.min(1, 0.55 + glow * 0.45);
+          const charIdx = Math.floor((Math.sin(t * 5 + i * 0.35) * 0.5 + 0.5) * (ASCII_CHARS.length - 2)) + 2;
+
+          if (glow > 0.45) {
+            ctx.fillStyle = `rgba(255, 248, 240, ${alpha})`;
+          } else {
+            ctx.fillStyle = `rgba(${colorRGB}, ${alpha})`;
+          }
+          ctx.fillText(ASCII_CHARS[charIdx], sx, sy);
+        }
+
+        // Светящаяся точка-искра на острие отрисовки
+        if (isSparkHead && count > 0 && progress < 1) {
+          const head = points[count - 1];
+          const hx = centerX + head.x * scale * pulseScale;
+          const hy = centerY + head.y * scale * pulseScale;
+
+          const grad = ctx.createRadialGradient(hx, hy, 1, hx, hy, 22);
+          grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+          grad.addColorStop(0.35, `rgba(${colorRGB}, 0.85)`);
+          grad.addColorStop(1, `rgba(${colorRGB}, 0)`);
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(hx, hy, 22, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (Math.random() < 0.7) {
+            spawnSparks(hx, hy, 1, 0.75, colorRGB === '255, 128, 46');
+          }
+        }
+      }
+
+      // Заливка сердца снизу вверх как жидкостью с волной и бликом
+      function drawLiquidFill(fillProgress, pulseScale, t) {
+        const yMin = -0.92; // верхняя точка сердца
+        const yMax = 1.02;  // нижнее острие
+        const waterLevel = yMax - (yMax - yMin) * easeInOut(fillProgress);
+
+        const stepX = Math.max(cellW, 8);
+        const stepY = Math.max(cellH, 10);
+
+        const startX = Math.floor((centerX - scale * 1.15) / stepX) * stepX;
+        const endX = centerX + scale * 1.15;
+        const startY = Math.floor((centerY - scale * 1.05) / stepY) * stepY;
+        const endY = centerY + scale * 1.1;
+
+        for (let sy = startY; sy <= endY; sy += stepY) {
+          for (let sx = startX; sx <= endX; sx += stepX) {
+            const nx = (sx - centerX) / (scale * pulseScale);
+            const ny = (sy - centerY) / (scale * pulseScale);
+
+            if (!isInsideHeart(nx, ny)) continue;
+
+            // Волна на поверхности жидкости
+            const wave = Math.sin(nx * 7.5 + t * 5.2) * 0.045 + Math.cos(nx * 12 - t * 3.1) * 0.018;
+            const depth = ny - (waterLevel + wave);
+            if (depth < 0) continue;
+
+            // Чем ближе к гребню волны — тем ярче светлый блик
+            const isCrest = depth < 0.1;
+            const shimmer = Math.sin(nx * 6 + ny * 8 - t * 3.5) * 0.5 + 0.5;
+            const density = Math.min(1, 0.35 + depth * 0.75 + shimmer * 0.25);
+            const charIdx = Math.min(
+              ASCII_CHARS.length - 1,
+              Math.floor(density * (ASCII_CHARS.length - 1))
+            );
+
+            if (isCrest && fillProgress < 0.99) {
+              ctx.fillStyle = `rgba(255, 240, 224, ${0.85 + shimmer * 0.15})`;
+            } else {
+              const r = 255;
+              const g = Math.floor(92 + shimmer * 68 + (1 - Math.min(1, depth)) * 35);
+              const b = Math.floor(24 + shimmer * 32);
+              const alpha = Math.min(0.95, 0.28 + depth * 0.45 + shimmer * 0.22);
+              ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha})`;
+            }
+
+            ctx.fillText(ASCII_CHARS[charIdx], sx, sy);
+          }
+        }
+      }
+
+      // Расходящиеся ASCII-кольца при каждом ударе сердца
+      function drawRipples() {
+        for (const r of ripples) {
+          ctx.strokeStyle = `rgba(255, 138, 56, ${r.alpha * 0.55})`;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          for (let i = 0; i < heartPoints.length; i += 2) {
+            const pt = heartPoints[i];
+            const px = centerX + pt.x * scale * r.radius;
+            const py = centerY + pt.y * scale * r.radius;
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.stroke();
+        }
+      }
+
+      // Отрисовка текста "all for you" с эффектом перебора символов
+      function drawFinalText(finaleElapsed, t) {
+        const revealProgress = Math.min(1, finaleElapsed / 2.2);
+        const charsToLock = Math.floor(revealProgress * FINAL_TEXT.length);
+        let display = '';
+
+        for (let i = 0; i < FINAL_TEXT.length; i++) {
+          const target = FINAL_TEXT[i];
+          if (target === ' ') {
+            display += ' ';
+          } else if (i < charsToLock) {
+            display += target;
+          } else if (i === charsToLock && finaleElapsed > 0.15) {
+            // Бегущий случайный символ перед фиксацией буквы
+            display += ASCII_CHARS[Math.floor((t * 18 + i) % ASCII_CHARS.length)];
+          } else {
+            display += ' ';
+          }
+        }
+
+        const textY = centerY + scale * 1.18 + Math.min(28, height * 0.04);
+        const fontSize = Math.max(20, Math.min(34, width * 0.068));
+
+        ctx.save();
+        ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+        ctx.letterSpacing = '0.16em';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        // Мягкое тёплое свечение текста
+        ctx.shadowColor = 'rgba(255, 128, 46, 0.75)';
+        ctx.shadowBlur = 18;
+        ctx.fillStyle = `rgba(255, 245, 236, ${Math.min(1, finaleElapsed / 1.1)})`;
+        ctx.fillText(display, centerX, textY);
+        ctx.restore();
+      }
+
+      // Отрисовка летящих частиц
+      function drawParticles() {
+        for (const p of particles) {
+          const a = Math.max(0, p.life / p.maxLife);
+          ctx.fillStyle = p.warm
+            ? `rgba(255, 152, 68, ${a})`
+            : `rgba(255, 245, 235, ${a})`;
+          ctx.fillText(p.ch, p.x, p.y);
+        }
+      }
+
+      // Перезапуск сцены по клику / тапу
+      function replay() {
+        startTime = performance.now();
+        lastBeatIndex = -1;
+        particles.length = 0;
+        ripples.length = 0;
+        replayHint.classList.remove('visible');
+      }
+
+      // Главный цикл рендера (60 fps)
+      function frame(now) {
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+        const t = (now - startTime) / 1000;
+
+        // Очищаем кадр с лёгким фоном
+        ctx.fillStyle = '#050507';
+        ctx.fillRect(0, 0, width, height);
+
+        // Тонкий фоновый градиент-ореол в центре
+        const bgGrad = ctx.createRadialGradient(centerX, centerY, 10, centerX, centerY, scale * 1.65);
+        bgGrad.addColorStop(0, 'rgba(255, 98, 24, 0.08)');
+        bgGrad.addColorStop(1, 'rgba(5, 5, 7, 0)');
+        ctx.fillStyle = bgGrad;
+        ctx.fillRect(0, 0, width, height);
+
+        // Определяем текущую сцену
+        let currentPhase = 'spark';
+        let pulseScale = 1;
+
+        if (t < T_SPARK_END) {
+          currentPhase = 'spark';
+          const p = Math.min(1, t / (T_SPARK_END - 0.3));
+          // Белая искра рисует бесконечность, оранжевая — сердце
+          drawCurveASCII(infPoints, p, '255, 242, 230', 0.9, t, true);
+          drawCurveASCII(heartPoints, p, '255, 128, 46', 1.0, t, true);
+        } else if (t < T_FILL_END) {
+          currentPhase = 'fill';
+          const fillProgress = (t - T_SPARK_END) / (T_FILL_END - T_SPARK_END);
+          drawLiquidFill(fillProgress, 1.0, t);
+          drawCurveASCII(infPoints, 1, '255, 242, 230', 0.9, t, false);
+          drawCurveASCII(heartPoints, 1, '255, 138, 56', 1.0, t, false);
+        } else if (t < T_PULSE_END) {
+          currentPhase = 'pulse';
+          const beat = getHeartbeat(t);
+          pulseScale = 1 + beat * 0.095;
+
+          // На каждом новом ударе пускаем волну и порцию искр
+          const beatIndex = Math.floor(t / (60 / 72));
+          if (beatIndex !== lastBeatIndex) {
+            lastBeatIndex = beatIndex;
+            ripples.push({ radius: 1.0, alpha: 0.75 });
+            const pt = heartPoints[Math.floor(Math.random() * heartPoints.length)];
+            spawnSparks(centerX + pt.x * scale, centerY + pt.y * scale, 10, 1.1, true);
+          }
+
+          drawRipples();
+          drawLiquidFill(1, pulseScale, t);
+          drawCurveASCII(infPoints, 1, '255, 242, 230', 0.9 * (1 + beat * 0.045), t, false);
+          drawCurveASCII(heartPoints, 1, '255, 148, 68', pulseScale, t, false);
+        } else {
+          currentPhase = 'finale';
+          const finaleElapsed = t - T_PULSE_END;
+          // Мягкое спокойное дыхание сердца в финале
+          const calmBeat = getHeartbeat(t) * 0.45;
+          pulseScale = 0.94 + calmBeat * 0.05;
+
+          ctx.save();
+          ctx.globalAlpha = 0.86;
+          drawLiquidFill(1, pulseScale, t);
+          drawCurveASCII(infPoints, 1, '255, 242, 230', 0.84, t, false);
+          drawCurveASCII(heartPoints, 1, '255, 132, 48', pulseScale, t, false);
+          ctx.restore();
+
+          drawFinalText(finaleElapsed, t);
+
+          if (finaleElapsed > 2.4) {
+            replayHint.classList.add('visible');
+          }
+        }
+
+        updateEffects(dt);
+        drawParticles();
+        phaseLabel.textContent = currentPhase;
+
+        requestAnimationFrame(frame);
+      }
+
+      window.addEventListener('resize', resize);
+      canvas.addEventListener('click', replay);
+      resize();
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
+
+
